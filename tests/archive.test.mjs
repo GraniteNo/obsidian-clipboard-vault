@@ -388,14 +388,19 @@ try {
   await monitor.setMonitoring(true);
   await flush();
   assert.deepEqual(stored, []);
-  clipboardText = "normal capture";
+  // 回归：没有原生助手时，后台 tick 绝不能自己读剪贴板。
+  // Chromium 侧读取会强制宿主重新渲染延迟渲染的数据（Win+Shift+S 图片），读失败会把剪贴板搅空。
+  clipboardText = "must not be read in background";
   await monitor.tick();
+  assert.deepEqual(stored, [], "background tick must not read the clipboard without the native helper");
+  // 只有原生助手送上来的快照才会被归档。
+  await monitor.poll(false, { kind: "text", text: "normal capture" });
   assert.deepEqual(stored, ["normal capture"]);
-  let finishReading;
-  monitor.readSnapshot = () => new Promise(resolve => { finishReading = resolve; });
-  const inFlight = monitor.tick();
+  let finishFingerprint;
+  monitor.fingerprint = () => new Promise(resolve => { finishFingerprint = resolve; });
+  const inFlight = monitor.poll(false, { kind: "text", text: "ignore in flight" });
   await monitor.pauseFor(15);
-  finishReading({ kind: "text", text: "ignore in flight" });
+  finishFingerprint("ignore in flight");
   await inFlight;
   assert.equal(monitor.isMonitoring, false);
   assert.equal(monitor.isTimedPaused, true);
@@ -418,7 +423,7 @@ try {
   assert.equal(saved.pauseUntil, 0);
   assert.deepEqual(stored, ["normal capture"]);
   clipboardText = "after resume";
-  await restored.tick();
+  await restored.poll(false, { kind: "text", text: "after resume" });
   assert.deepEqual(stored, ["normal capture", "after resume"]);
   await restored.pauseFor(5);
   clipboardText = "manual during pause";

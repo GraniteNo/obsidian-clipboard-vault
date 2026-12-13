@@ -1,6 +1,6 @@
 {
   "name": "clipboard-vault",
-  "version": "1.6.0",
+  "version": "1.6.2",
   "private": true,
   "scripts": {
     "build": "node esbuild.config.mjs",

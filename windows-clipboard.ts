@@ -3,9 +3,9 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 declare const require: ((id: string) => unknown) | undefined;
 
 export type WindowsSnapshot =
-  | { kind: "text"; text: string }
-  | { kind: "image"; bytes: Uint8Array }
-  | { kind: "files"; paths: string[] }
+  | { kind: "text"; text: string; seq?: number }
+  | { kind: "image"; bytes: Uint8Array; seq?: number }
+  | { kind: "files"; paths: string[]; seq?: number }
   | null;
 
 type Spawn = typeof import("node:child_process").spawn;
@@ -29,12 +29,17 @@ function getSpawn(): Spawn | null {
 export function parseWindowsLine(line: string): { kind: "ready" | "empty" | "oversize-image" } | WindowsSnapshot {
   const raw = JSON.parse(line) as Record<string, unknown>;
   if (raw.kind === "ready" || raw.kind === "empty" || raw.kind === "oversize-image") return { kind: raw.kind };
-  if (raw.kind === "text" && typeof raw.text === "string") return { kind: "text", text: raw.text };
+  const seq = typeof raw.seq === "number" && Number.isFinite(raw.seq) ? raw.seq : undefined;
+  if (raw.kind === "text" && typeof raw.text === "string") {
+    return seq === undefined ? { kind: "text", text: raw.text } : { kind: "text", text: raw.text, seq };
+  }
   if (raw.kind === "files" && Array.isArray(raw.paths) && raw.paths.every(path => typeof path === "string")) {
-    return { kind: "files", paths: raw.paths };
+    const paths = raw.paths as string[];
+    return seq === undefined ? { kind: "files", paths } : { kind: "files", paths, seq };
   }
   if (raw.kind === "image" && typeof raw.png === "string") {
-    return { kind: "image", bytes: new Uint8Array(Buffer.from(raw.png, "base64")) };
+    const bytes = new Uint8Array(Buffer.from(raw.png, "base64"));
+    return seq === undefined ? { kind: "image", bytes } : { kind: "image", bytes, seq };
   }
   throw new Error("未知的 Windows 剪切板数据");
 }

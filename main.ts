@@ -13,6 +13,10 @@ const PAUSE_MINUTES = [5, 15, 30] as const;
 const CLEANUP_INTERVALS = [1, 3, 7] as const;
 const CLEANUP_CHECK_MS = 30 * 60 * 1000;
 const CLEANUP_BACKUP_KEEP = 10;
+// 原生助手失败后的重启退避（毫秒）。后台监控只走原生助手，绝不在 Chromium 侧读剪贴板。
+const NATIVE_RESTART_DELAYS = [5000, 15000, 60000, 120000, 300000] as const;
+// 同一个快照（同一次复制）最多重试几次保存，避免无限重放同一个序列号。
+const MAX_SNAPSHOT_ATTEMPTS = 2;
 type PauseMinutes = typeof PAUSE_MINUTES[number];
 type DateScope = "all" | "today" | "yesterday" | "week" | "date";
 type ImageFileMode = "attachment" | "path";
@@ -618,6 +622,9 @@ export default class ClipboardVaultPlugin extends Plugin {
   private windowsBridge: WindowsClipboardBridge | null = null;
   private nativeWarning = "";
   private pendingNative: WindowsSnapshot | undefined;
+  private pendingAttempts = 0;
+  private nativeRetry = 0;
+  private nativeRestartTimer: number | null = null;
   private openingPanel: Promise<void> | null = null;
   private removalModal: RemoveEntryModal | null = null;
   private cleanupModal: CleanupModal | null = null;
@@ -696,6 +703,9 @@ export default class ClipboardVaultPlugin extends Plugin {
     this.windowsBridge?.stop();
     this.windowsBridge = null;
     this.pendingNative = undefined;
+    this.pendingAttempts = 0;
+    this.clearNativeRestart();
+    this.nativeRetry = 0;
   }
 
   private clearResumeTimer(): void {
@@ -766,9 +776,11 @@ export default class ClipboardVaultPlugin extends Plugin {
     this.nativeWarning = "";
     this.lastFingerprint = null;
     this.fallbackNeedsBaseline = true;
+    this.pendingAttempts = 0;
+    this.nativeRetry = 0;
     this.timer = window.setInterval(() => void this.tick(), this.settings.intervalMs);
     this.startWindowsBridge();
-    if (!this.windowsBridge) void this.tick();
+    if (!this.windowsBridge) this.scheduleNativeRestart();
     this.updateStatus();
     if (notify) new Notice("剪切板监控已开启");
     await this.saveMonitoringSettings();
@@ -789,7 +801,7 @@ export default class ClipboardVaultPlugin extends Plugin {
     if (this.lastError) return `监控异常：${this.lastError}`;
     if (this.windowsBridge?.isReady) return `Windows 原生监控中 · 每 ${this.settings.intervalMs / 1000} 秒检查一次`;
     if (this.windowsBridge) return "正在启动 Windows 剪切板监控…";
-    if (this.nativeWarning) return `监控中（原生读取不可用，已使用备用接口）`;
+    if (this.nativeWarning) return "原生读取暂不可用 · 正在自动重试（备用接口仅用于“立即捕获”）";
     return `监控中 · 每 ${this.settings.intervalMs / 1000} 秒检查一次`;
   }
 
@@ -810,23 +822,33 @@ export default class ClipboardVaultPlugin extends Plugin {
       this.settings.intervalMs,
       snapshot => {
         if (this.windowsBridge !== bridge) return;
-        if (this.busy || Date.now() < this.nextAttempt) this.pendingNative = snapshot;
-        else void this.poll(false, snapshot);
+        if (this.busy || Date.now() < this.nextAttempt) {
+          if (this.pendingNative === undefined) this.pendingAttempts = 0;
+          this.pendingNative = snapshot;
+        } else {
+          this.pendingAttempts = 0;
+          void this.poll(false, snapshot);
+        }
       },
       error => {
         if (this.windowsBridge !== bridge) return;
         this.windowsBridge = null;
         bridge.stop();
         this.pendingNative = undefined;
+        this.pendingAttempts = 0;
         this.fallbackNeedsBaseline = true;
         this.nextAttempt = 0;
         this.nativeWarning = error.message;
         console.warn("[Clipboard Vault] Windows clipboard helper", error);
         this.updateStatus();
         void this.refreshPanel();
+        // 不再永久降级到 Chromium 读取：改为退避重启原生助手。
+        this.scheduleNativeRestart();
       },
       () => {
         if (this.windowsBridge !== bridge) return;
+        this.nativeRetry = 0;
+        this.clearNativeRestart();
         this.lastError = "";
         this.nativeWarning = "";
         this.nextAttempt = 0;
@@ -842,14 +864,34 @@ export default class ClipboardVaultPlugin extends Plugin {
     this.windowsBridge?.start();
   }
 
+  private clearNativeRestart(): void {
+    if (this.nativeRestartTimer !== null) window.clearTimeout(this.nativeRestartTimer);
+    this.nativeRestartTimer = null;
+  }
+
+  private scheduleNativeRestart(): void {
+    this.clearNativeRestart();
+    if (!this.isMonitoring) return;
+    const delay = NATIVE_RESTART_DELAYS[Math.min(this.nativeRetry, NATIVE_RESTART_DELAYS.length - 1)];
+    this.nativeRetry++;
+    this.nativeRestartTimer = window.setTimeout(() => {
+      this.nativeRestartTimer = null;
+      if (!this.isMonitoring || this.windowsBridge) return;
+      this.startWindowsBridge();
+      if (!this.windowsBridge) this.scheduleNativeRestart();
+    }, delay);
+  }
+
   private async tick(): Promise<void> {
+    if (!this.isMonitoring) return;
     if (this.pendingNative !== undefined && Date.now() >= this.nextAttempt) {
       const snapshot = this.pendingNative;
       this.pendingNative = undefined;
       await this.poll(false, snapshot);
-    } else if (!this.windowsBridge) {
-      await this.poll(false);
     }
+    // 后台监控只由原生助手驱动（它自己按序列号判断变化）。
+    // 这里刻意不再走 readSnapshot()：Electron/Chromium 读剪贴板会强制宿主进程
+    // 重新渲染延迟渲染的数据（Win+Shift+S 的图片），读失败时会把剪贴板搅空。
   }
 
   private reportError(error: unknown, phase: "读取" | "保存"): void {
@@ -857,7 +899,6 @@ export default class ClipboardVaultPlugin extends Plugin {
     const detail = `${phase}失败：${message}`;
     const changed = this.lastError !== detail;
     this.lastError = detail;
-    this.nextAttempt = Date.now() + 30000;
     this.updateStatus();
     if (changed) new Notice(phase === "读取" ? "剪切板读取受限。请在 Obsidian 前台重试，或检查当前版本的剪切板权限。" : "剪切板内容保存失败，请检查归档目录和磁盘空间。", 8000);
     console.warn(`[Clipboard Vault] ${phase}`, error);
@@ -879,7 +920,12 @@ export default class ClipboardVaultPlugin extends Plugin {
   }
 
   private async poll(force: boolean, override?: WindowsSnapshot): Promise<void> {
-    if (this.busy || (!this.isMonitoring && !force) || (!force && Date.now() < this.nextAttempt)) return;
+    if (this.busy) return;
+    if (!force && (!this.isMonitoring || Date.now() < this.nextAttempt)) {
+      // 退避期间到了新快照：留着等下一轮 tick，不要在这里读。
+      if (override !== undefined && this.pendingNative === undefined) this.pendingNative = override;
+      return;
+    }
     if (!force && override === undefined && this.windowsBridge?.isReady) return;
     this.busy = true;
     const generation = this.monitorGeneration;
@@ -898,12 +944,21 @@ export default class ClipboardVaultPlugin extends Plugin {
       phase = "保存";
       const outcome = await this.store(snapshot, hash);
       if (generation === this.monitorGeneration) this.lastFingerprint = hash;
+      if (!force) { this.pendingAttempts = 0; this.nextAttempt = 0; }
       if (force) new Notice(outcome);
       if (outcome === "已保存") await this.refreshPanel();
       if (this.lastError) { this.lastError = ""; this.updateStatus(); }
     } catch (error) {
       if (!force && (generation !== this.monitorGeneration || !this.isMonitoring)) return;
-      if (!force && phase === "保存" && override !== undefined) this.pendingNative = override;
+      // 只有“保存”失败才重放，且有限次数；读取失败一律丢弃该序列号（不再 30 秒无限重试）。
+      if (!force && phase === "保存" && override !== undefined && this.pendingAttempts < MAX_SNAPSHOT_ATTEMPTS) {
+        this.pendingAttempts++;
+        this.pendingNative = override;
+        this.nextAttempt = Date.now() + (this.pendingAttempts >= MAX_SNAPSHOT_ATTEMPTS ? 60000 : 15000);
+      } else {
+        this.pendingNative = undefined;
+        this.pendingAttempts = 0;
+      }
       this.reportError(error, phase);
     } finally {
       this.busy = false;

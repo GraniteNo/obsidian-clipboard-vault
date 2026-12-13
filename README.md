@@ -4,7 +4,7 @@ Windows 桌面版 Obsidian 插件。Obsidian 运行期间检查剪切板，将�
 
 ## 安装
 
-1. 在 [GitHub Releases](https://github.com/GraniteNo/obsidian-clipboard-vault/releases/latest) 下载 `clipboard-vault-1.6.0-install.zip`。
+1. 在 [GitHub Releases](https://github.com/GraniteNo/obsidian-clipboard-vault/releases/latest) 下载 `clipboard-vault-1.6.2-install.zip`。
 2. 解压安装包，将整个 `clipboard-vault` 文件夹放入你的 Vault 的 `.obsidian/plugins/` 下。升级时覆盖旧文件；请保留新的 `clipboard-helper.ps1`。
 3. 重启 Obsidian，在“设置 → 第三方插件”中启用 **Clipboard Vault**。
 4. 点击左侧剪切板图标打开管理面板；在“设置 → Clipboard Vault”调整保存根目录、日期文件夹层级、监控间隔及过滤规则。
@@ -40,7 +40,17 @@ Windows 桌面版 Obsidian 插件。Obsidian 运行期间检查剪切板，将�
 
 ## 兼容性
 
-在 Windows 上，插件优先运行随包提供的本地 PowerShell 剪切板读取程序，以识别图像数据和资源管理器的文件列表。它不会向网络发送数据。如果该程序无法运行，插件继续尝试 Electron 和浏览器剪切板接口；备用接口可能要求 Obsidian 在前台或取得剪切板权限。若状态栏显示“原生读取不可用”或“读取失败”，请在 Obsidian 前台尝试“立即捕获”，并检查 `clipboard-helper.ps1` 是否在插件目录中。持续后台监控需在你的 Obsidian 版本上实际验证。
+在 Windows 上，插件运行随包提供的本地 PowerShell 剪切板读取程序，以识别图像数据和资源管理器的文件列表。它不会向网络发送数据。
+
+后台监控只使用这个原生程序：
+
+- 它按系统剪切板序列号判断是否有新的复制，发现变化后先等约 0.4 秒再读取，避免在截图工具仍在写入时取到残缺数据。
+- 同一份内容最多重试 3 次读取（间隔约 0、80、200 毫秒），失败就跳过这一份，不会反复重读同一个序列号，也不会因为一次失败而退出。
+- 如果程序意外退出，插件会按 5 秒、15 秒、1 分钟、2 分钟、5 分钟的间隔自动重启它；状态栏显示“原生读取暂不可用 · 正在自动重试”。重启成功后自动恢复监控。
+
+后台监控不再回退到 Electron / Chromium 读取：那种读取会强制剪贴板宿主重新渲染延迟渲染的数据（例如 `Win+Shift+S` 截图），读取失败时可能把剪贴板内容清空。Electron 和浏览器接口只在“立即捕获”时作为备用，可能要求 Obsidian 在前台或取得剪切板权限。
+
+若状态栏长时间显示“原生读取暂不可用”，请确认 `clipboard-helper.ps1` 在插件目录中并与插件版本一致，以及系统允许运行 PowerShell 脚本。“立即捕获”可以先手动保存当前剪切板内容。
 
 ## 从源码构建
 
